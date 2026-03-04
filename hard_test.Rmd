@@ -1,0 +1,135 @@
+---
+title: "Hard Test — Predicting the Best Times to Spot Wildlife"
+author: "Tripti"
+date: "March 2026"
+output: html_document
+---
+
+```{r include=FALSE}
+library(dplyr)
+library(ecotourism)
+
+data(glowworms)
+data(gouldian_finch)
+data(manta_rays)
+data(orchids)
+data(weather)
+
+knitr::opts_chunk$set(
+  echo    = TRUE,
+  message = FALSE,
+  warning = FALSE
+)
+```
+
+The hard test asked me to write a function that takes occurrence and weather data and predicts the top five days and times to spot an organism. My first question when I read this was — what does predict mean here? We do not have future weather forecasts in the package. What we have is ten years of sighting records with timestamps and the weather conditions on those days. So the approach I took was: find the combinations of month, weekday, and hour that have historically produced the most sightings, and report the average weather conditions that tend to go along with them. That is the prediction — if these conditions repeat, this is when you are most likely to see the organism.
+
+## Step 1 — Understanding what data is available
+
+The occurrence datasets (`glowworms`, `gouldian_finch`, `manta_rays`, `orchids`) each have a `ws_id` column — the ID of the nearest weather station to each sighting. They also have `date`, `month`, `weekday`, and `hour` for each sighting. The `weather` dataset has daily weather records per station — temperature, rainfall, wind speed.
+
+The joining key is `ws_id` and `date`. Once joined, each sighting has the weather conditions from that day attached to it.
+
+One thing I noticed early — both the occurrence and weather datasets have columns called `month`, `weekday`, `day`, and `year`. If I joined them without being careful, I would end up with `month.x` and `month.y` conflicts. The cleaner approach is to select only the weather columns I actually need before joining, which avoids the naming clash entirely.
+
+## Step 2 — The function
+
+```{r}
+predict_top_sightings <- function(occurrence, n = 5) {
+
+  # Select only the weather columns needed — avoids name conflicts on
+  # month, weekday, day, year which exist in both datasets
+  weather_slim <- ecotourism::weather |>
+    dplyr::select(ws_id, date, temp, max, min, prcp, rainy, wind_speed)
+
+  # Join occurrence with weather on ws_id + date
+  joined <- occurrence |>
+    dplyr::left_join(weather_slim, by = c("ws_id", "date"))
+
+  # Group by month + weekday + hour, count sightings,
+  # and summarise weather conditions for each combination
+  joined |>
+    dplyr::group_by(month, weekday, hour) |>
+    dplyr::summarise(
+      n_sightings   = dplyr::n(),
+      mean_temp     = mean(temp,       na.rm = TRUE),
+      mean_max_temp = mean(max,        na.rm = TRUE),
+      mean_min_temp = mean(min,        na.rm = TRUE),
+      mean_prcp     = mean(prcp,       na.rm = TRUE),
+      pct_rainy     = mean(rainy,      na.rm = TRUE) * 100,
+      mean_wind     = mean(wind_speed, na.rm = TRUE),
+      .groups = "drop"
+    ) |>
+    dplyr::arrange(dplyr::desc(n_sightings)) |>
+    dplyr::slice_head(n = n) |>
+    dplyr::mutate(
+      month_name = month.name[month],
+      rank       = dplyr::row_number()
+    ) |>
+    dplyr::select(
+      rank, month_name, weekday, hour,
+      n_sightings, mean_temp, mean_max_temp,
+      mean_min_temp, mean_prcp, pct_rainy, mean_wind
+    )
+}
+```
+
+## Step 3 — Results for each organism
+
+#### Gouldian Finch
+
+```{r}
+predict_top_sightings(gouldian_finch)
+```
+
+The Gouldian Finch is spotted most in July and August, early morning around 6–7am, with zero rainfall and warm dry conditions — max temperatures around 31–37°C. This makes sense for a bird in northern Australia where July is dry season. Early morning is typical for birdwatching in general.
+
+#### Glowworms
+
+```{r}
+predict_top_sightings(glowworms)
+```
+
+Glowworms are mostly spotted in December in Tasmania, with some results at 10pm and 11pm which makes sense — they are bioluminescent and more visible at night. The NaN values in rows 4 and 5 mean those sightings had no matching weather records in the dataset, so weather could not be summarised for those combinations.
+
+#### Manta Rays
+
+```{r}
+predict_top_sightings(manta_rays)
+```
+
+Manta rays are spotted most in June and July, consistently at hour 0 — midnight. This is unexpected at first glance, but looking at the data earlier I noticed many manta ray records have `MACHINE_OBSERVATION` as the record type, likely from acoustic or satellite tags. These would record at midnight by default when no exact time is known. So the hour 0 pattern is an artefact of the data collection method rather than a real behaviour pattern.
+
+#### Orchids
+
+```{r}
+predict_top_sightings(orchids)
+```
+
+Orchids peak in September, on weekends, between 10am and 12pm. September is spring in Australia — the orchid blooming season. Weekends and mid-morning suggest these are human observers out on walks. The high rainfall percentages in some rows are interesting — some orchid species may prefer wetter conditions or the sightings are simply from wetter regions of Western Australia.
+
+## What this function tells you
+
+If you are planning a trip to spot wildlife, this function gives you a practical starting point — the month, day of week, and time of day when each organism has historically been seen most often, along with the typical weather on those days. It works for any organism dataset in the ecotourism package.
+
+The manta ray results also showed something useful about data quality — the midnight hour pattern revealed that machine observations default to hour 0. A more advanced version of this function could filter by `record_type == "HUMAN_OBSERVATION"` to give cleaner predictions for wildlife tourists who want to know when people actually go out and spot these animals.
+
+## Fixing the manta ray results
+
+The midnight pattern in manta rays bothered me so I looked at the `record_type` column.
+
+```{r}
+table(manta_rays$record_type)
+```
+
+675 out of 953 records are `MACHINE_OBSERVATION` — from acoustic tags or satellite trackers attached to the rays. When a machine records a sighting with no exact time, it defaults to 00:00 — midnight. So the hour 0 pattern was not real behaviour, just a data artefact.
+
+Filtering to only human observations gives a much cleaner result:
+
+```{r}
+manta_rays |>
+  filter(record_type == "HUMAN_OBSERVATION") |>
+  predict_top_sightings()
+```
+
+Now the top result is June, Tuesday, 11am — 25 sightings, mild temperature around 20°C, no rain. That is a realistic time for someone to spot a manta ray from a boat or beach. This tells us that for organisms with mixed record types, filtering to `HUMAN_OBSERVATION` before calling the function gives predictions that are actually useful for a wildlife tourist planning a trip.
